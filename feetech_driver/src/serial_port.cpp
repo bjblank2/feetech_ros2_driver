@@ -1,4 +1,5 @@
 #include <spdlog/spdlog.h>
+#include <thread>
 
 #include <feetech_driver/serial_port.hpp>
 
@@ -89,6 +90,11 @@ Result SerialPort::configure(const LibSerial::BaudRate baud_rate) {
 
   try {
     port_.SetBaudRate(baud_rate);
+    // USB CDC devices retain bytes in the kernel FIFO across open/close cycles.
+    // Wait briefly for any in-flight bytes to arrive, then flush the buffer so
+    // the first READ command gets a clean response.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    port_.FlushInputBuffer();
   } catch (const std::runtime_error& e) {
     return tl::make_unexpected(fmt::format("Configuring the serial port failed: [{}]", e.what()));
   }
@@ -110,8 +116,8 @@ Result SerialPort::open() {
 Result SerialPort::close() {
   try {
     port_.Close();
-  } catch (const LibSerial::AlreadyOpen& e) {
-    return tl::make_unexpected(fmt::format("close [{}]: {}", dev_.c_str(), e.what()));
+  } catch (const LibSerial::NotOpen&) {
+    return {};  // never opened; not an error
   } catch (const std::runtime_error& e) {
     return tl::make_unexpected(fmt::format("close [{}]: {}", dev_.c_str(), e.what()));
   }

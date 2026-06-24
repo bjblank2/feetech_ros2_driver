@@ -1,5 +1,6 @@
 #pragma once
 
+#include <feetech_driver/common.hpp>
 #include <feetech_driver/communication_protocol.hpp>
 #include <feetech_driver/serial_port.hpp>
 #include <hardware_interface/handle.hpp>
@@ -45,11 +46,13 @@ class FeetechHardwareInterface : public hardware_interface::SystemInterface {
   std::unique_ptr<feetech_driver::CommunicationProtocol> communication_protocol_;
 
   std::vector<double> hw_positions_;
+  std::vector<double> hw_velocities_;
   std::vector<double> state_hw_positions_;
   std::vector<double> state_hw_velocities_;
   std::vector<uint8_t> previous_hw_positions_;
 
   std::vector<uint8_t> joint_ids_;
+  std::vector<feetech_driver::OperationMode> joint_modes_;
 
   CallbackReturn init_transport_();
   CallbackReturn load_yaml_config_and_warn_(JointIdConfigMap& out_yaml);

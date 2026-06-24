@@ -8,6 +8,7 @@
 #include <experimental/array>
 #include <feetech_driver/serial_port.hpp>
 #include <numeric>
+#include <thread>
 
 namespace feetech_driver {
 
@@ -97,6 +98,19 @@ class CommunicationProtocol {
       to_sts(&buffer[i][5], &buffer[i][6], encode_sign_magnitude(speed[i], SMS_STS_SIGN_BIT_VELOCITY));
     }
     return sync_write(ids, SMS_STS_ACC, buffer);
+  }
+
+  Result sync_write_velocity(const std::vector<uint8_t>& ids, const std::vector<int>& velocities) {
+    if (ids.size() != velocities.size()) {
+      return tl::make_unexpected(
+          fmt::format("IDs[={}] and velocities[={}] must have the same size", ids.size(), velocities.size()));
+    }
+    std::vector<std::array<uint8_t, 2>> buffer;
+    buffer.resize(ids.size());
+    for (size_t i = 0; i < ids.size(); ++i) {
+      to_sts(&buffer[i][0], &buffer[i][1], encode_sign_magnitude(velocities[i], SMS_STS_SIGN_BIT_VELOCITY));
+    }
+    return sync_write(ids, SMS_STS_GOAL_SPEED_L, buffer);
   }
 
   Result reg_write_position(const uint8_t id, const int position, const int speed, const int acceleration) {
@@ -201,6 +215,16 @@ class CommunicationProtocol {
   /// @param data The buffer to store the data
   template <std::size_t N>
   Result read(const uint8_t id, const uint8_t memory_address, std::array<uint8_t, N>* data) {
+    // Ensure all pending writes are physically sent, then clear any stale RX bytes
+    // before issuing the READ request.
+    // The 2 ms sleep between drain() and flush() is intentional: on USB-CDC
+    // half-duplex adapters (e.g. /dev/ttyACM0) the adapter emits direction-
+    // turnaround 0xFF bytes that arrive ~1 ms AFTER tcdrain() returns due to
+    // USB polling latency. Without the sleep those bytes slip past the flush
+    // and corrupt check_head() on the first servos read after a write burst.
+    (void)serial_port_->drain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    (void)serial_port_->flashInputBuffer();
     auto write_result = write_buffer(id, memory_address, std::array<uint8_t, 1>{N}, kInstructionRead).and_then([&] {
       return check_head();
     });
@@ -235,7 +259,9 @@ class CommunicationProtocol {
   /// @param parameters Additional control information that needs to be supplemented
   template <std::size_t N>
   Result write(const uint8_t id, const uint8_t memory_address, const std::array<uint8_t, N>& parameters) {
-    return write_buffer(id, memory_address, parameters, kInstructionWrite).and_then([&] { return read_response(id); });
+    // STATUS_RETURN_LEVEL=1 (servo default): servo only responds to READ/PING, not WRITE.
+    // Execute the write and don't wait for a response.
+    return write_buffer(id, memory_address, parameters, kInstructionWrite);
   }
 
  private:
