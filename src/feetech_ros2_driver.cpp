@@ -9,6 +9,7 @@
 #include <range/v3/range/conversion.hpp>
 #include <range/v3/view/all.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -81,26 +82,31 @@ CallbackReturn FeetechHardwareInterface::load_yaml_config_and_warn_(JointIdConfi
     return CallbackReturn::ERROR;
   }
 
-  // Re-key by servo id
-  for (auto& [name, params] : *loaded) {
-    auto it = params.find("id");
-    if (it == params.end()) {
-      spdlog::error("YAML joint '{}' has no 'id' parameter", name);
-      return CallbackReturn::ERROR;
+  try {
+    // Re-key by servo id
+    for (auto& [name, params] : *loaded) {
+      auto it = params.find("id");
+      if (it == params.end()) {
+        spdlog::error("YAML joint '{}' has no 'id' parameter", name);
+        return CallbackReturn::ERROR;
+      }
+      int id = std::stoi(it->second);
+      if (!out_yaml.emplace(id, std::move(params)).second) {
+        spdlog::error("Duplicate servo id {} in YAML (joint '{}')", id, name);
+        return CallbackReturn::ERROR;
+      }
     }
-    int id = std::stoi(it->second);
-    if (!out_yaml.emplace(id, std::move(params)).second) {
-      spdlog::error("Duplicate servo id {} in YAML (joint '{}')", id, name);
-      return CallbackReturn::ERROR;
-    }
-  }
 
-  // Warn: URDF ids missing in YAML
-  for (const auto& j : info_.joints) {
-    auto id_it = j.parameters.find("id");
-    if (id_it != j.parameters.end() && out_yaml.find(std::stoi(id_it->second)) == out_yaml.end()) {
-      spdlog::warn("URDF joint '{}' (id={}) has no YAML entry (using URDF defaults)", j.name, id_it->second);
+    // Warn: URDF ids missing in YAML
+    for (const auto& j : info_.joints) {
+      auto id_it = j.parameters.find("id");
+      if (id_it != j.parameters.end() && out_yaml.find(std::stoi(id_it->second)) == out_yaml.end()) {
+        spdlog::warn("URDF joint '{}' (id={}) has no YAML entry (using URDF defaults)", j.name, id_it->second);
+      }
     }
+  } catch (const std::exception& e) {
+    spdlog::error("Failed to parse joint_config_file servo ids: {}", e.what());
+    return CallbackReturn::ERROR;
   }
 
   return CallbackReturn::SUCCESS;
@@ -110,108 +116,119 @@ CallbackReturn FeetechHardwareInterface::configure_joints_(const JointIdConfigMa
   joint_ids_.assign(info_.joints.size(), 0);
   joint_modes_.resize(info_.joints.size(), feetech_driver::OperationMode::kPosition);
 
+  std::set<int> seen_ids;
+
   for (size_t i = 0; i < info_.joints.size(); ++i) {
     const auto& joint = info_.joints[i];
     const std::string& joint_name = joint.name;
 
-    // Required: id (from URDF — hardware identity)
-    const auto urdf_id_it = joint.parameters.find("id");
-    if (urdf_id_it == joint.parameters.end()) {
-      spdlog::error("Joint '{}' does not have required 'id' parameter", joint_name);
-      return CallbackReturn::ERROR;
-    }
-    const int id = std::stoi(urdf_id_it->second);
-    joint_ids_[i] = static_cast<uint8_t>(id);
-
-    // Merge YAML config (looked up by servo id) over URDF params
-    JointParams merged_params;
-    if (auto it = yaml_by_id.find(id); it != yaml_by_id.end()) {
-      merged_params = merge_joint_params(it->second, joint.parameters);
-    } else {
-      merged_params = JointParams(joint.parameters.begin(), joint.parameters.end());
-    }
-
-    if (merged_params.find("offset") != merged_params.end()) {
-      spdlog::warn("Joint '{}': 'offset' param is deprecated and ignored — use 'homing_offset' instead", joint_name);
-    }
-
-    // Parse operating_mode (0=position, 1=speed/velocity, 2=open-loop PWM, 3=step servo)
-    if (auto it = merged_params.find("operating_mode"); it != merged_params.end()) {
-      joint_modes_[i] = static_cast<feetech_driver::OperationMode>(std::stoi(it->second));
-    }
-
-    // Disable torque and unlock EPROM before writing parameters
-    if (const auto result = communication_protocol_->disable_torque(joint_ids_[i]); !result) {
-      spdlog::error("FeetechHardwareInterface::configure_joints_ disable_torque -> {}", result.error());
-      return CallbackReturn::ERROR;
-    }
-
-    // Single-byte parameters (0-255)
-    for (const auto& [parameter_name, address] : {std::pair{"p_coefficient", SMS_STS_P_COEF},
-                                                  {"d_coefficient", SMS_STS_D_COEF},
-                                                  {"i_coefficient", SMS_STS_I_COEF},
-                                                  {"overload_torque", SMS_STS_OVERLOAD_TORQUE},
-                                                  {"return_delay_time", SMS_STS_RETURN_DELAY},
-                                                  {"acceleration", SMS_STS_ACC}}) {
-      if (const auto param_it = merged_params.find(parameter_name); param_it != merged_params.end()) {
-        const auto result = communication_protocol_->write(
-            joint_ids_[i], address, std::experimental::make_array(static_cast<uint8_t>(std::stoi(param_it->second))));
-        if (!result) {
-          spdlog::error("FeetechHardwareInterface::configure_joints_ -> {}", result.error());
-          return CallbackReturn::ERROR;
-        }
-      }
-    }
-
-    // Two-byte unsigned parameters
-    for (const auto& [parameter_name, address] : {std::pair{"range_min", SMS_STS_MIN_ANGLE_LIMIT_L},
-                                                  {"range_max", SMS_STS_MAX_ANGLE_LIMIT_L},
-                                                  {"max_torque_limit", SMS_STS_MAX_TORQUE_L},
-                                                  {"protection_current", SMS_STS_PROTECTION_CURRENT_L}}) {
-      if (const auto param_it = merged_params.find(parameter_name); param_it != merged_params.end()) {
-        std::array<uint8_t, 2> buf{};
-        feetech_driver::to_sts(&buf[0], &buf[1], std::stoi(param_it->second));
-        const auto result = communication_protocol_->write(joint_ids_[i], address, buf);
-        if (!result) {
-          spdlog::error("FeetechHardwareInterface::configure_joints_ -> {}", result.error());
-          return CallbackReturn::ERROR;
-        }
-      }
-    }
-
-    // Two-byte signed parameters (sign-magnitude encoding)
-    for (const auto& [parameter_name, address, sign_bit] :
-         {std::tuple{"homing_offset", SMS_STS_OFS_L, SMS_STS_SIGN_BIT_HOMING_OFFSET}}) {
-      if (const auto param_it = merged_params.find(parameter_name); param_it != merged_params.end()) {
-        std::array<uint8_t, 2> buf{};
-        const int value = feetech_driver::encode_sign_magnitude(std::stoi(param_it->second), sign_bit);
-        feetech_driver::to_sts(&buf[0], &buf[1], value);
-        const auto result = communication_protocol_->write(joint_ids_[i], address, buf);
-        if (!result) {
-          spdlog::error("FeetechHardwareInterface::configure_joints_ -> {}", result.error());
-          return CallbackReturn::ERROR;
-        }
-      }
-    }
-
-    // Write operating mode to EEPROM (register 33) while EEPROM is still unlocked
-    if (const auto result = communication_protocol_->set_mode(joint_ids_[i], joint_modes_[i]); !result) {
-      spdlog::error("FeetechHardwareInterface::configure_joints_ set_mode -> {}", result.error());
-      return CallbackReturn::ERROR;
-    }
-
-    // Lock EPROM after writing parameters (for all joints)
-    if (const auto result = communication_protocol_->lock_eprom(joint_ids_[i]); !result) {
-      spdlog::error("FeetechHardwareInterface::configure_joints_ lock_eprom -> {}", result.error());
-      return CallbackReturn::ERROR;
-    }
-
-    // Only enable torque for joints with command interfaces (Follower Arm)
-    if (!joint.command_interfaces.empty()) {
-      if (const auto result = communication_protocol_->set_torque(joint_ids_[i], true); !result) {
-        spdlog::error("FeetechHardwareInterface::configure_joints_ set_torque -> {}", result.error());
+    try {
+      // Required: id (from URDF — hardware identity)
+      const auto urdf_id_it = joint.parameters.find("id");
+      if (urdf_id_it == joint.parameters.end()) {
+        spdlog::error("Joint '{}' does not have required 'id' parameter", joint_name);
         return CallbackReturn::ERROR;
       }
+      const int id = std::stoi(urdf_id_it->second);
+      if (!seen_ids.insert(id).second) {
+        spdlog::error("Joint '{}' reuses servo id={} already assigned to another joint", joint_name, id);
+        return CallbackReturn::ERROR;
+      }
+      joint_ids_[i] = static_cast<uint8_t>(id);
+
+      // Merge YAML config (looked up by servo id) over URDF params
+      JointParams merged_params;
+      if (auto it = yaml_by_id.find(id); it != yaml_by_id.end()) {
+        merged_params = merge_joint_params(it->second, joint.parameters);
+      } else {
+        merged_params = JointParams(joint.parameters.begin(), joint.parameters.end());
+      }
+
+      if (merged_params.find("offset") != merged_params.end()) {
+        spdlog::warn("Joint '{}': 'offset' param is deprecated and ignored — use 'homing_offset' instead", joint_name);
+      }
+
+      // Parse operating_mode (0=position, 1=speed/velocity, 2=open-loop PWM, 3=step servo)
+      if (auto it = merged_params.find("operating_mode"); it != merged_params.end()) {
+        joint_modes_[i] = static_cast<feetech_driver::OperationMode>(std::stoi(it->second));
+      }
+
+      // Disable torque and unlock EPROM before writing parameters
+      if (const auto result = communication_protocol_->disable_torque(joint_ids_[i]); !result) {
+        spdlog::error("FeetechHardwareInterface::configure_joints_ disable_torque -> {}", result.error());
+        return CallbackReturn::ERROR;
+      }
+
+      // Single-byte parameters (0-255)
+      for (const auto& [parameter_name, address] : {std::pair{"p_coefficient", SMS_STS_P_COEF},
+                                                    {"d_coefficient", SMS_STS_D_COEF},
+                                                    {"i_coefficient", SMS_STS_I_COEF},
+                                                    {"overload_torque", SMS_STS_OVERLOAD_TORQUE},
+                                                    {"return_delay_time", SMS_STS_RETURN_DELAY},
+                                                    {"acceleration", SMS_STS_ACC}}) {
+        if (const auto param_it = merged_params.find(parameter_name); param_it != merged_params.end()) {
+          const auto result = communication_protocol_->write(
+              joint_ids_[i], address, std::experimental::make_array(static_cast<uint8_t>(std::stoi(param_it->second))));
+          if (!result) {
+            spdlog::error("FeetechHardwareInterface::configure_joints_ -> {}", result.error());
+            return CallbackReturn::ERROR;
+          }
+        }
+      }
+
+      // Two-byte unsigned parameters
+      for (const auto& [parameter_name, address] : {std::pair{"range_min", SMS_STS_MIN_ANGLE_LIMIT_L},
+                                                    {"range_max", SMS_STS_MAX_ANGLE_LIMIT_L},
+                                                    {"max_torque_limit", SMS_STS_MAX_TORQUE_L},
+                                                    {"protection_current", SMS_STS_PROTECTION_CURRENT_L}}) {
+        if (const auto param_it = merged_params.find(parameter_name); param_it != merged_params.end()) {
+          std::array<uint8_t, 2> buf{};
+          feetech_driver::to_sts(&buf[0], &buf[1], std::stoi(param_it->second));
+          const auto result = communication_protocol_->write(joint_ids_[i], address, buf);
+          if (!result) {
+            spdlog::error("FeetechHardwareInterface::configure_joints_ -> {}", result.error());
+            return CallbackReturn::ERROR;
+          }
+        }
+      }
+
+      // Two-byte signed parameters (sign-magnitude encoding)
+      for (const auto& [parameter_name, address, sign_bit] :
+           {std::tuple{"homing_offset", SMS_STS_OFS_L, SMS_STS_SIGN_BIT_HOMING_OFFSET}}) {
+        if (const auto param_it = merged_params.find(parameter_name); param_it != merged_params.end()) {
+          std::array<uint8_t, 2> buf{};
+          const int value = feetech_driver::encode_sign_magnitude(std::stoi(param_it->second), sign_bit);
+          feetech_driver::to_sts(&buf[0], &buf[1], value);
+          const auto result = communication_protocol_->write(joint_ids_[i], address, buf);
+          if (!result) {
+            spdlog::error("FeetechHardwareInterface::configure_joints_ -> {}", result.error());
+            return CallbackReturn::ERROR;
+          }
+        }
+      }
+
+      // Write operating mode to EEPROM (register 33) while EEPROM is still unlocked
+      if (const auto result = communication_protocol_->set_mode(joint_ids_[i], joint_modes_[i]); !result) {
+        spdlog::error("FeetechHardwareInterface::configure_joints_ set_mode -> {}", result.error());
+        return CallbackReturn::ERROR;
+      }
+
+      // Lock EPROM after writing parameters (for all joints)
+      if (const auto result = communication_protocol_->lock_eprom(joint_ids_[i]); !result) {
+        spdlog::error("FeetechHardwareInterface::configure_joints_ lock_eprom -> {}", result.error());
+        return CallbackReturn::ERROR;
+      }
+
+      // Only enable torque for joints with command interfaces (Follower Arm)
+      if (!joint.command_interfaces.empty()) {
+        if (const auto result = communication_protocol_->set_torque(joint_ids_[i], true); !result) {
+          spdlog::error("FeetechHardwareInterface::configure_joints_ set_torque -> {}", result.error());
+          return CallbackReturn::ERROR;
+        }
+      }
+    } catch (const std::exception& e) {
+      spdlog::error("Joint '{}': failed to parse configuration: {}", joint_name, e.what());
+      return CallbackReturn::ERROR;
     }
   }
 
@@ -288,11 +305,17 @@ hardware_interface::return_type FeetechHardwareInterface::read(const rclcpp::Tim
   }
   ranges::for_each(data | ranges::views::enumerate, [&](const auto& values) {
     const auto& [index, readings] = values;
-    state_hw_positions_[index] = feetech_driver::to_radians(
-        feetech_driver::from_sts(feetech_driver::WordBytes{.low = readings[0], .high = readings[1]}) -
-        feetech_driver::kStsMidpoint);
-    state_hw_velocities_[index] = feetech_driver::to_radians(
-        feetech_driver::from_sts(feetech_driver::WordBytes{.low = readings[2], .high = readings[3]}));
+    // Present_Position and Present_Speed are sign-magnitude encoded (bit 15 = sign), matching
+    // how Goal_Position/Goal_Speed are encoded on write (see sync_write_position/velocity below)
+    // and CommunicationProtocol::read_position/read_speed — decode before use.
+    const int raw_position = feetech_driver::decode_sign_magnitude(
+        feetech_driver::from_sts(feetech_driver::WordBytes{.low = readings[0], .high = readings[1]}),
+        SMS_STS_SIGN_BIT_POSITION);
+    const int raw_velocity = feetech_driver::decode_sign_magnitude(
+        feetech_driver::from_sts(feetech_driver::WordBytes{.low = readings[2], .high = readings[3]}),
+        SMS_STS_SIGN_BIT_VELOCITY);
+    state_hw_positions_[index] = feetech_driver::to_radians(raw_position - feetech_driver::kStsMidpoint);
+    state_hw_velocities_[index] = feetech_driver::to_radians(raw_velocity);
   });
   return hardware_interface::return_type::OK;
 }
